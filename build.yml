@@ -1,0 +1,727 @@
+name: Build Hey Nova
+on: [push, workflow_dispatch]
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: 8.7
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/com/nova/app app/src/main/assets
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.nova.app'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.nova.app'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 16
+                  versionName '1.0'
+              }
+          }
+          dependencies {
+              implementation 'net.java.dev.jna:jna:5.13.0@aar'
+              implementation 'com.alphacephei:vosk-android:0.3.47@aar'
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <uses-permission android:name="android.permission.READ_CONTACTS"/>
+              <uses-permission android:name="android.permission.CALL_PHONE"/>
+              <uses-permission android:name="com.android.alarm.permission.SET_ALARM"/>
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <queries>
+                  <intent><action android:name="android.speech.RecognitionService"/></intent>
+                  <intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent>
+                  <package android:name="com.instagram.android"/>
+                  <package android:name="com.android.chrome"/>
+                  <package android:name="com.google.android.apps.maps"/>
+                  <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
+                  <package android:name="com.google.android.youtube"/>
+                  <package android:name="com.whatsapp"/>
+              </queries>
+              <application android:label="Nova Assistant" android:icon="@drawable/logo" android:allowBackup="false">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <receiver android:name=".BootReceiver" android:exported="true">
+                      <intent-filter><action android:name="android.intent.action.BOOT_COMPLETED"/></intent-filter>
+                  </receiver>
+                  <service android:name=".NovaAccess" android:label="Nova voice control" android:exported="true"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
+                      <meta-data android:name="android.accessibilityservice" android:resource="@xml/access_config"/>
+                  </service>
+                  <service android:name=".NovaService" android:foregroundServiceType="microphone"/>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/nova/app/MainActivity.java <<'EOF'
+          package com.nova.app;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.widget.*;
+          import android.speech.tts.TextToSpeech;
+
+          public class MainActivity extends Activity {
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(48, 200, 48, 48);
+                  Button start = new Button(this);
+                  start.setText("Start Nova");
+                  Button stop = new Button(this);
+                  stop.setText("Stop Nova");
+                  android.content.SharedPreferences prefs = getSharedPreferences("nova", MODE_PRIVATE);
+                  EditText title = new EditText(this);
+                  title.setHint("What should Nova call you?");
+                  title.setText(prefs.getString("title", "sir"));
+                  Button save = new Button(this);
+                  save.setText("Save");
+                  save.setOnClickListener(v -> {
+                      prefs.edit().putString("title", title.getText().toString().trim()).apply();
+                      Toast.makeText(this, "Saved", Toast.LENGTH_SHORT).show();
+                  });
+                  box.addView(title);
+                  box.addView(save);
+                  box.addView(start);
+                  box.addView(stop);
+                  Button ax = new Button(this);
+                  ax.setText("Enable accessibility");
+                  ax.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+                  box.addView(ax);
+                  TextView vlabel = new TextView(this);
+                  vlabel.setText("Nova's voice:");
+                  Spinner sp = new Spinner(this);
+                  Button test = new Button(this);
+                  test.setText("Test voice");
+                  final TextToSpeech[] tts = new TextToSpeech[1];
+                  final java.util.List<android.speech.tts.Voice> list = new java.util.ArrayList<>();
+                  tts[0] = new TextToSpeech(this, st -> {
+                      if (st != TextToSpeech.SUCCESS || tts[0].getVoices() == null) return;
+                      for (android.speech.tts.Voice v : tts[0].getVoices()) {
+                          String l = v.getLocale().getLanguage();
+                          if (l.equals("en") || l.equals("hi")) list.add(v);
+                      }
+                      list.sort((x, y) -> x.getName().compareTo(y.getName()));
+                      java.util.List<String> names = new java.util.ArrayList<>();
+                      int sel = 0;
+                      String saved = prefs.getString("voice", "");
+                      for (int i = 0; i < list.size(); i++) {
+                          names.add(list.get(i).getName() + " (" + list.get(i).getLocale() + ")");
+                          if (list.get(i).getName().equals(saved)) sel = i;
+                      }
+                      sp.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, names));
+                      sp.setSelection(sel);
+                  });
+                  sp.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+                      @Override public void onItemSelected(AdapterView<?> parent, android.view.View v, int pos, long id) {
+                          if (pos < list.size()) prefs.edit().putString("voice", list.get(pos).getName()).apply();
+                      }
+                      @Override public void onNothingSelected(AdapterView<?> parent) {}
+                  });
+                  test.setOnClickListener(v -> {
+                      if (list.isEmpty()) return;
+                      tts[0].setVoice(list.get(sp.getSelectedItemPosition()));
+                      tts[0].speak("Yes, " + prefs.getString("title", "sir") + "?", TextToSpeech.QUEUE_FLUSH, null, "t");
+                  });
+                  box.addView(vlabel);
+                  box.addView(sp);
+                  box.addView(test);
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.addView(box);
+                  setContentView(scroll);
+                  requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO,
+                          "android.permission.POST_NOTIFICATIONS", "android.permission.READ_CONTACTS", "android.permission.CALL_PHONE"}, 1);
+                  start.setOnClickListener(v -> {
+                      if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                          Toast.makeText(this, "Allow microphone in app settings", Toast.LENGTH_LONG).show();
+                      } else if (!Settings.canDrawOverlays(this)) {
+                          startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                  Uri.parse("package:" + getPackageName())));
+                      } else {
+                          startForegroundService(new Intent(this, NovaService.class));
+                      }
+                  });
+                  stop.setOnClickListener(v -> stopService(new Intent(this, NovaService.class)));
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/nova/app/NovaService.java <<'EOF'
+          package com.nova.app;
+
+          import android.app.*;
+          import android.content.Intent;
+          import android.os.IBinder;
+          import java.util.Locale;
+          import org.json.JSONArray;
+          import android.hardware.camera2.CameraCharacteristics;
+          import android.hardware.camera2.CameraManager;
+          import android.media.AudioManager;
+          import android.provider.MediaStore;
+          import android.provider.Settings;
+          import android.accessibilityservice.AccessibilityService;
+          import android.speech.tts.TextToSpeech;
+          import android.widget.Toast;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.net.Uri;
+          import android.database.Cursor;
+          import android.content.pm.PackageManager;
+          import android.content.pm.ResolveInfo;
+          import android.provider.AlarmClock;
+          import android.provider.ContactsContract;
+          import android.speech.tts.UtteranceProgressListener;
+          import java.util.List;
+          import java.util.regex.Matcher;
+          import java.util.regex.Pattern;
+          import org.json.JSONObject;
+          import org.vosk.Model;
+          import org.vosk.Recognizer;
+          import org.vosk.android.*;
+
+          public class NovaService extends Service implements RecognitionListener {
+              private SpeechService speech;
+              private long awakeUntil = 0;
+              private boolean started = false;
+              private boolean stopped = false;
+              private TextToSpeech tts;
+              private Model voskModel;
+              private android.speech.SpeechRecognizer asker;
+              private boolean busy = false;
+              private String mode = "";
+              private final Handler main = new Handler(Looper.getMainLooper());
+
+              @Override
+              public int onStartCommand(Intent i, int flags, int id) {
+                  if (started) return START_NOT_STICKY;
+                  started = true;
+                  tts = new TextToSpeech(this, status -> {});
+                  tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                      @Override public void onStart(String u) {}
+                      @Override public void onDone(String u) { next(u); }
+                      @Override public void onError(String u) { next(u); }
+                  });
+                  getSystemService(NotificationManager.class).createNotificationChannel(
+                          new NotificationChannel("nova", "Nova", NotificationManager.IMPORTANCE_LOW));
+                  startForeground(1, new Notification.Builder(this, "nova")
+                          .setContentTitle("Nova is listening")
+                          .setSmallIcon(android.R.drawable.ic_btn_speak_now).build());
+                  StorageService.unpack(this, "model-en-us", "model", this::listen,
+                          e -> say("Model error: " + e.getMessage()));
+                  return START_NOT_STICKY;
+              }
+
+              private void listen(Model model) {
+                  if (stopped) return;
+                  voskModel = model;
+                  busy = false;
+                  try {
+                      Recognizer r = new Recognizer(model, 16000f,
+                              "[\"hey nova\",\"hey\",\"nova\",\"hello\",\"over\",\"no\",\"you tube\",\"what's up\",\"camera\",\"home\",\"instant gram\",\"chrome\",\"maps\",\"torch on\",\"torch off\",\"volume up\",\"volume down\",\"open app\",\"call\",\"search\",\"timer\",\"alarm\",\"go back\",\"recent apps\",\"notifications\",\"quick settings\",\"screenshot\",\"lock screen\",\"scroll down\",\"scroll up\",\"open settings\",\"wi fi settings\",\"bluetooth settings\",\"click search\",\"click ok\",\"click allow\",\"click next\",\"click send\",\"click cancel\",\"[unk]\"]");
+                      r.setWords(true);
+                      speech = new SpeechService(r, 16000f);
+                      speech.startListening(this);
+                      say("Say: Hey Nova");
+                  } catch (Exception e) {
+                      say("Mic error: " + e.getMessage());
+                  }
+              }
+
+              @Override
+              public void onResult(String json) {
+                  if (busy) return;
+                  try {
+                      String text = new JSONObject(json).optString("text");
+                      if (text.contains("hey nova") && sure(new JSONObject(json))) {
+                          awakeUntil = System.currentTimeMillis() + 8000;
+                          speak("Yes, " + userTitle() + "?");
+                      }
+                      if (System.currentTimeMillis() > awakeUntil) return;
+                      if (text.contains("you tube")) { speak("Opening YouTube"); open(getPackageManager().getLaunchIntentForPackage("com.google.android.youtube")); }
+                      else if (text.contains("what's up")) { speak("Opening WhatsApp"); open(getPackageManager().getLaunchIntentForPackage("com.whatsapp")); }
+                      else if (text.contains("camera")) { speak("Opening camera"); open(new Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)); }
+                      else if (text.contains("home")) { speak("Opening home"); open(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)); }
+                      else if (text.contains("instant gram")) { speak("Opening Instagram"); open(getPackageManager().getLaunchIntentForPackage("com.instagram.android")); }
+                      else if (text.contains("chrome")) { speak("Opening Chrome"); open(getPackageManager().getLaunchIntentForPackage("com.android.chrome")); }
+                      else if (text.contains("maps")) { speak("Opening Maps"); open(getPackageManager().getLaunchIntentForPackage("com.google.android.apps.maps")); }
+                      else if (text.contains("torch on")) torch(true);
+                      else if (text.contains("torch off")) torch(false);
+                      else if (text.contains("volume up")) volume(AudioManager.ADJUST_RAISE);
+                      else if (text.contains("volume down")) volume(AudioManager.ADJUST_LOWER);
+                      else if (text.contains("go back")) global(AccessibilityService.GLOBAL_ACTION_BACK);
+                      else if (text.contains("recent apps")) global(AccessibilityService.GLOBAL_ACTION_RECENTS);
+                      else if (text.contains("notifications")) global(AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS);
+                      else if (text.contains("quick settings")) global(AccessibilityService.GLOBAL_ACTION_QUICK_SETTINGS);
+                      else if (text.contains("screenshot")) global(AccessibilityService.GLOBAL_ACTION_TAKE_SCREENSHOT);
+                      else if (text.contains("lock screen")) global(AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN);
+                      else if (text.contains("scroll down")) scroll(true);
+                      else if (text.contains("scroll up")) scroll(false);
+                      else if (text.contains("wi fi settings")) { speak("Opening Wi-Fi settings"); open(new Intent(Settings.ACTION_WIFI_SETTINGS)); }
+                      else if (text.contains("bluetooth settings")) { speak("Opening Bluetooth settings"); open(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS)); }
+                      else if (text.contains("open settings")) { speak("Opening settings"); open(new Intent(Settings.ACTION_SETTINGS)); }
+                      else if (text.contains("click ")) clickLabel(text.substring(text.indexOf("click ") + 6));
+                      else if (text.contains("open app")) ask("app", "Which app?");
+                      else if (text.contains("call")) ask("call", "Who should I call?");
+                      else if (text.contains("search")) ask("search", "What should I search for?");
+                      else if (text.contains("timer")) ask("timer", "For how long?");
+                      else if (text.contains("alarm")) ask("alarm", "For what time?");
+                  } catch (Exception e) {
+                      say("Error: " + e.getMessage());
+                  }
+              }
+
+              private boolean sure(JSONObject o) throws Exception {
+                  JSONArray words = o.optJSONArray("result");
+                  if (words == null) return false;
+                  for (int n = 0; n < words.length(); n++) {
+                      JSONObject w = words.getJSONObject(n);
+                      String word = w.getString("word");
+                      if ((word.equals("hey") || word.equals("nova")) && w.getDouble("conf") < 0.9) return false;
+                  }
+                  return true;
+              }
+
+              private String userTitle() { return getSharedPreferences("nova", MODE_PRIVATE).getString("title", "sir"); }
+
+              private boolean needAccess() {
+                  awakeUntil = 0;
+                  if (NovaAccess.instance != null) return false;
+                  speak("Please turn on Nova in accessibility settings");
+                  return true;
+              }
+
+              private void global(int action) {
+                  if (needAccess()) return;
+                  NovaAccess.instance.performGlobalAction(action);
+              }
+
+              private void scroll(boolean forward) {
+                  if (needAccess()) return;
+                  if (!NovaAccess.instance.scroll(forward)) speak("Nothing to scroll");
+              }
+
+              private void clickLabel(String label) {
+                  if (needAccess()) return;
+                  if (!NovaAccess.instance.click(label)) speak("I cannot find " + label);
+              }
+
+
+              private void ask(String m, String prompt) {
+                  awakeUntil = 0;
+                  mode = m;
+                  busy = true;
+                  if (speech != null) { speech.stop(); speech.shutdown(); speech = null; }
+                  applyVoice();
+                  tts.speak(prompt, TextToSpeech.QUEUE_FLUSH, null, "prompt");
+              }
+
+              private void next(String id) {
+                  main.post(() -> {
+                      if (stopped) return;
+                      if (id.equals("prompt")) hear();
+                      else if (id.equals("done")) { busy = false; if (voskModel != null) listen(voskModel); }
+                  });
+              }
+
+              private void done(String msg) {
+                  say(msg);
+                  applyVoice();
+                  tts.speak(msg, TextToSpeech.QUEUE_FLUSH, null, "done");
+              }
+
+              private void hear() {
+                  if (!android.speech.SpeechRecognizer.isRecognitionAvailable(this)) { done("Speech recognition is not available"); return; }
+                  if (asker != null) asker.destroy();
+                  asker = android.speech.SpeechRecognizer.createSpeechRecognizer(this);
+                  asker.setRecognitionListener(new android.speech.RecognitionListener() {
+                      @Override public void onResults(Bundle b) {
+                          java.util.ArrayList<String> list = b.getStringArrayList(android.speech.SpeechRecognizer.RESULTS_RECOGNITION);
+                          if (list == null || list.isEmpty()) done("I did not hear you");
+                          else handle(list.get(0));
+                      }
+                      @Override public void onError(int code) { done("I did not hear you"); }
+                      @Override public void onReadyForSpeech(Bundle b) { say("Listening..."); }
+                      @Override public void onBeginningOfSpeech() {}
+                      @Override public void onRmsChanged(float v) {}
+                      @Override public void onBufferReceived(byte[] b) {}
+                      @Override public void onEndOfSpeech() {}
+                      @Override public void onPartialResults(Bundle b) {}
+                      @Override public void onEvent(int t, Bundle b) {}
+                  });
+                  Intent i = new Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                  i.putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL, android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                  i.putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE, "en-IN");
+                  asker.startListening(i);
+              }
+
+              private void handle(String said) {
+                  String t = said.toLowerCase(Locale.ROOT).trim();
+                  try {
+                      if (mode.equals("app")) openApp(t.replaceFirst("^open ", ""));
+                      else if (mode.equals("call")) callName(t.replaceFirst("^call ", ""));
+                      else if (mode.equals("search")) {
+                          String q = t.replaceFirst("^search (for )?", "");
+                          open(new Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + Uri.encode(q))));
+                          done("Searching " + q);
+                      }
+                      else if (mode.equals("timer")) setTimer(t);
+                      else if (mode.equals("alarm")) setAlarm(t);
+                  } catch (Exception e) {
+                      done("Sorry, that failed");
+                  }
+              }
+
+              private void openApp(String name) {
+                  PackageManager pm = getPackageManager();
+                  List<ResolveInfo> apps = pm.queryIntentActivities(
+                          new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0);
+                  ResolveInfo best = null;
+                  String bestLabel = "";
+                  int bestScore = 0;
+                  for (ResolveInfo ri : apps) {
+                      String label = ri.loadLabel(pm).toString().toLowerCase(Locale.ROOT);
+                      int score = 0;
+                      if (label.equals(name)) score = 3;
+                      else if (label.startsWith(name)) score = 2;
+                      else if (label.contains(name) || (label.length() >= 3 && name.contains(label))) score = 1;
+                      if (score > bestScore || (score == bestScore && score > 0 && label.length() < bestLabel.length())) {
+                          best = ri; bestScore = score; bestLabel = label;
+                      }
+                  }
+                  if (best == null) { done("I could not find " + name); return; }
+                  open(pm.getLaunchIntentForPackage(best.activityInfo.packageName));
+                  done("Opening " + bestLabel);
+              }
+
+              private void callName(String name) {
+                  if (checkSelfPermission("android.permission.READ_CONTACTS") != PackageManager.PERMISSION_GRANTED) {
+                      done("Please allow contacts in the app settings");
+                      return;
+                  }
+                  String number = null;
+                  String shown = name;
+                  try (Cursor c = getContentResolver().query(ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                          new String[]{ContactsContract.CommonDataKinds.Phone.NUMBER, ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME},
+                          ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME + " LIKE ?", new String[]{"%" + name + "%"}, null)) {
+                      if (c != null && c.moveToFirst()) { number = c.getString(0); shown = c.getString(1); }
+                  }
+                  if (number == null) { done("I could not find " + name + " in your contacts"); return; }
+                  boolean direct = checkSelfPermission("android.permission.CALL_PHONE") == PackageManager.PERMISSION_GRANTED;
+                  open(new Intent(direct ? Intent.ACTION_CALL : Intent.ACTION_DIAL, Uri.parse("tel:" + Uri.encode(number))));
+                  done("Calling " + shown);
+              }
+
+              private void setTimer(String t) {
+                  Matcher m = Pattern.compile("(\\d+)\\s*(second|sec|minute|min|hour|hr)").matcher(t);
+                  int total = 0;
+                  while (m.find()) {
+                      int n = Integer.parseInt(m.group(1));
+                      String u = m.group(2);
+                      total += u.startsWith("h") ? n * 3600 : u.startsWith("m") ? n * 60 : n;
+                  }
+                  if (total == 0) { done("Please say a time like 5 minutes"); return; }
+                  startActivity(new Intent(AlarmClock.ACTION_SET_TIMER).putExtra(AlarmClock.EXTRA_LENGTH, total)
+                          .putExtra(AlarmClock.EXTRA_SKIP_UI, true).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                  done("Timer set");
+              }
+
+              private void setAlarm(String t) {
+                  Matcher m = Pattern.compile("(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm)?").matcher(t.replace(".", ""));
+                  if (!m.find()) { done("Please say a time like 7 AM"); return; }
+                  int h = Integer.parseInt(m.group(1));
+                  int min = m.group(2) == null ? 0 : Integer.parseInt(m.group(2));
+                  String ap = m.group(3);
+                  if ("pm".equals(ap) && h < 12) h += 12;
+                  if ("am".equals(ap) && h == 12) h = 0;
+                  if (h > 23 || min > 59) { done("That time is not valid"); return; }
+                  startActivity(new Intent(AlarmClock.ACTION_SET_ALARM).putExtra(AlarmClock.EXTRA_HOUR, h)
+                          .putExtra(AlarmClock.EXTRA_MINUTES, min).putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                  done("Alarm set");
+              }
+
+              private void torch(boolean on) throws Exception {
+                  awakeUntil = 0;
+                  CameraManager cm = getSystemService(CameraManager.class);
+                  for (String id : cm.getCameraIdList()) {
+                      Boolean flash = cm.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+                      if (Boolean.TRUE.equals(flash)) { cm.setTorchMode(id, on); return; }
+                  }
+                  say("No torch found");
+              }
+
+              private void volume(int direction) {
+                  awakeUntil = 0;
+                  getSystemService(AudioManager.class).adjustStreamVolume(
+                          AudioManager.STREAM_MUSIC, direction, AudioManager.FLAG_SHOW_UI);
+              }
+
+              private void open(Intent i) {
+                  awakeUntil = 0;
+                  if (i == null) { say("App not found"); return; }
+                  startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+              }
+
+              private void applyVoice() {
+                  String name = getSharedPreferences("nova", MODE_PRIVATE).getString("voice", "");
+                  if (!name.isEmpty() && tts.getVoices() != null) {
+                      for (android.speech.tts.Voice v : tts.getVoices()) {
+                          if (v.getName().equals(name)) { tts.setVoice(v); return; }
+                      }
+                  }
+                  tts.setLanguage(Locale.US);
+              }
+
+              private void speak(String s) { applyVoice(); tts.speak(s, TextToSpeech.QUEUE_FLUSH, null, "nova"); }
+
+              private void say(String s) { Toast.makeText(this, s, Toast.LENGTH_SHORT).show(); }
+
+              @Override public void onPartialResult(String s) {}
+              @Override public void onFinalResult(String s) {}
+              @Override public void onError(Exception e) { say("Error: " + e.getMessage()); }
+              @Override public void onTimeout() {}
+              @Override public IBinder onBind(Intent i) { return null; }
+
+              @Override
+              public void onDestroy() {
+                  stopped = true;
+                  if (speech != null) { speech.stop(); speech.shutdown(); }
+                  if (asker != null) asker.destroy();
+                  if (tts != null) tts.shutdown();
+                  super.onDestroy();
+              }
+          }
+          EOF
+
+          mkdir -p app/src/main/res/xml app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <resources>
+              <string name="access_desc">Lets Nova press back, scroll and tap on screen when you ask by voice.</string>
+          </resources>
+          EOF
+          cat > app/src/main/res/xml/access_config.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:description="@string/access_desc"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagDefault"
+              android:canRetrieveWindowContent="true"
+              android:notificationTimeout="100"/>
+          EOF
+
+          cat > app/src/main/java/com/nova/app/NovaAccess.java <<'EOF'
+          package com.nova.app;
+
+          import android.accessibilityservice.AccessibilityService;
+          import android.content.Intent;
+          import android.view.accessibility.AccessibilityEvent;
+          import android.view.accessibility.AccessibilityNodeInfo;
+          import java.util.List;
+
+          public class NovaAccess extends AccessibilityService {
+              static NovaAccess instance;
+
+              @Override protected void onServiceConnected() { instance = this; }
+              @Override public boolean onUnbind(Intent i) { instance = null; return super.onUnbind(i); }
+              @Override public void onAccessibilityEvent(AccessibilityEvent e) {}
+              @Override public void onInterrupt() {}
+
+              boolean scroll(boolean forward) {
+                  AccessibilityNodeInfo root = getRootInActiveWindow();
+                  if (root == null) return false;
+                  AccessibilityNodeInfo n = findScrollable(root);
+                  if (n == null) return false;
+                  return n.performAction(forward ? AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+                          : AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD);
+              }
+
+              private AccessibilityNodeInfo findScrollable(AccessibilityNodeInfo n) {
+                  if (n.isScrollable()) return n;
+                  for (int i = 0; i < n.getChildCount(); i++) {
+                      AccessibilityNodeInfo c = n.getChild(i);
+                      if (c != null) {
+                          AccessibilityNodeInfo r = findScrollable(c);
+                          if (r != null) return r;
+                      }
+                  }
+                  return null;
+              }
+
+              boolean click(String label) {
+                  AccessibilityNodeInfo root = getRootInActiveWindow();
+                  if (root == null) return false;
+                  List<AccessibilityNodeInfo> found = root.findAccessibilityNodeInfosByText(label.trim());
+                  for (AccessibilityNodeInfo n : found) {
+                      AccessibilityNodeInfo t = n;
+                      while (t != null && !t.isClickable()) t = t.getParent();
+                      if (t != null && t.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true;
+                  }
+                  return false;
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/nova/app/BootReceiver.java <<'EOF'
+          package com.nova.app;
+
+          import android.app.*;
+          import android.content.*;
+
+          public class BootReceiver extends BroadcastReceiver {
+              @Override
+              public void onReceive(Context c, Intent i) {
+                  if (!Intent.ACTION_BOOT_COMPLETED.equals(i.getAction())) return;
+                  NotificationManager n = c.getSystemService(NotificationManager.class);
+                  n.createNotificationChannel(new NotificationChannel("boot", "Restart reminder",
+                          NotificationManager.IMPORTANCE_DEFAULT));
+                  PendingIntent tap = PendingIntent.getActivity(c, 0,
+                          new Intent(c, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+                  n.notify(2, new Notification.Builder(c, "boot")
+                          .setContentTitle("Tap to restart Nova")
+                          .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                          .setContentIntent(tap).setAutoCancel(true).build());
+              }
+          }
+          EOF
+
+          mkdir -p app/src/main/res/drawable
+          base64 -d > app/src/main/res/drawable/logo.jpg <<'EOF'
+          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
+          WjnF2soiIkrVEREIX//Z
+          EOF
+
+          curl -fL -o model.zip https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip
+          unzip -q model.zip
+          mv vosk-model-small-en-us-0.15 app/src/main/assets/model-en-us
+          echo nova-1 > app/src/main/assets/model-en-us/uuid
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hey-nova-apk
+          path: app/build/outputs/apk/debug/app-debug.apk

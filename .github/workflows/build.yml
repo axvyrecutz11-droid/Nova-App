@@ -31,7 +31,7 @@ jobs:
                   applicationId 'com.nova.app'
                   minSdk 26
                   targetSdk 34
-                  versionCode 15
+                  versionCode 16
                   versionName '1.0'
               }
           }
@@ -530,10 +530,15 @@ jobs:
           }
           EOF
 
-          mkdir -p app/src/main/res/xml
+          mkdir -p app/src/main/res/xml app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <resources>
+              <string name="access_desc">Lets Nova press back, scroll and tap on screen when you ask by voice.</string>
+          </resources>
+          EOF
           cat > app/src/main/res/xml/access_config.xml <<'EOF'
           <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-              android:description="Lets Nova press back, scroll and tap on screen when you ask by voice."
+              android:description="@string/access_desc"
               android:accessibilityFeedbackType="feedbackGeneric"
               android:accessibilityFlags="flagDefault"
               android:canRetrieveWindowContent="true"
